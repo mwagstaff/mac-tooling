@@ -32,7 +32,7 @@ def list_devices(discovery_seconds):
 
 def select_device(devices, name):
     def normalized(value):
-        return value.replace('’', "'").casefold()
+        return ' '.join(value.replace('’', "'").casefold().split())
 
     matches = [d for d in devices if d.get('simulator') is False
                and d.get('platform') != 'com.apple.platform.macosx'
@@ -53,13 +53,13 @@ def find_available_device(name, discovery_seconds=3):
     return select_device(list_devices(discovery_seconds), name)
 
 
-def lock_status(identifier):
+def lock_status(identifier, timeout=5):
     """Return whether unlocking is required, or None when Xcode cannot tell."""
     try:
         response = subprocess.run(
             ['xcrun', 'devicectl', 'device', 'info', 'lockState', '--device', identifier,
-             '--quiet', '--timeout', '5', '--json-output', '-'],
-            capture_output=True, text=True, timeout=6, check=True)
+             '--quiet', '--timeout', str(timeout), '--json-output', '-'],
+            capture_output=True, text=True, timeout=timeout + 1, check=True)
         locked = json.loads(response.stdout)['result']['passcodeRequired']
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return None

@@ -503,3 +503,8 @@ bindkey $'\e[1;3C' forward-word
 
 source "$HOME/.config/zsh/dev-git-prompt/dev-git-prompt.zsh"
 alias simoff='xcrun simctl shutdown all'
+
+# App Store Connect for local Xcode builds
+export ASC_KEY_PATH="$HOME/.appstoreconnect/private_keys/AuthKey_WRS5H9KUJ8.p8"
+export ASC_KEY_ID=WRS5H9KUJ8
+export ASC_ISSUER_ID=69a6de84-c84f-47e3-e053-5b8c7c11a4d1

@@ -1,6 +1,8 @@
 import json
 from pathlib import Path
+import plistlib
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -72,7 +74,7 @@ class PhoneStatusTests(unittest.TestCase):
                 patch('sys.stderr'), patch('builtins.print') as prompt:
             run_ios.wait_for_unlock(self.phone)
         self.assertEqual(sleep.call_count, 2)
-        self.assertEqual([call.args for call in check.call_args_list], [('udid',)] * 3)
+        self.assertEqual([call.args for call in check.call_args_list], [('udid', 5)] * 3)
         prompt.assert_called_once()
 
     def test_unlocked_device_continues_immediately(self):
@@ -104,7 +106,7 @@ class PhoneStatusTests(unittest.TestCase):
                 device = dict(name=name, identifier='selected-udid')
                 states = iter([False, True, False])
 
-                def lock(identifier):
+                def lock(identifier, timeout):
                     self.assertEqual(identifier, device['identifier'])
                     events.append('lock check')
                     return next(states)
@@ -125,7 +127,8 @@ class PhoneStatusTests(unittest.TestCase):
                         patch('run_ios.scheme_candidates', return_value=['Game']), \
                         patch('run_ios.capture', return_value=json.dumps([dict(buildSettings=settings)])), \
                         patch('run_ios.lock_status', side_effect=lock), patch('sys.stdin.isatty', return_value=True), \
-                        patch('run_ios.time.sleep'), patch('run_ios.run', side_effect=execute), patch('builtins.print'):
+                        patch('run_ios.time.sleep'), patch('run_ios.build', side_effect=lambda selector: execute(['xcodebuild', *selector])), \
+                        patch('run_ios.run', side_effect=execute), patch('builtins.print'):
                     run_ios.main()
                 lookup.assert_called_once_with(name)
                 workspace.assert_called_once_with(project)
@@ -149,7 +152,8 @@ class PhoneStatusTests(unittest.TestCase):
                     patch('run_ios.discover', return_value=[project]), patch('run_ios.workspace_for', return_value=project), \
                     patch('run_ios.scheme_candidates', return_value=['Game']), patch('run_ios.wait_for_unlock') as unlock, \
                     patch('run_ios.capture', return_value=json.dumps([dict(buildSettings=settings)])), \
-                    patch('run_ios.run', side_effect=execute), patch('builtins.print'):
+                    patch('run_ios.build', side_effect=lambda selector: execute(['xcodebuild', *selector])), \
+                        patch('run_ios.run', side_effect=execute), patch('builtins.print'):
                 if first_install_fails:
                     with self.assertRaisesRegex(ValueError, 'Ippygelda'):
                         run_ios.main()
@@ -165,6 +169,101 @@ class PhoneStatusTests(unittest.TestCase):
                              [['skyla', '/tmp/Game.app'], ['nova', '/tmp/Game.app']])
             self.assertEqual([c[c.index('--device') + 1] for c in commands if 'launch' in c],
                              ['nova'] if first_install_fails else ['skyla', 'nova'])
+
+    def test_build_recovers_only_from_missing_account(self):
+        selector = ['-scheme', 'Example']
+        diagnostic = 'Example.xcodeproj: error: No Accounts: Add a new account in Accounts settings.'
+        key = ['-authenticationKeyPath', '/example/key.p8', '-authenticationKeyID', 'key',
+               '-authenticationKeyIssuerID', 'issuer']
+        for status, line, flags, retry_status in [
+            (0, diagnostic, [], None),
+            (65, 'error: compilation failed', [], None),
+            (65, diagnostic, key, 0),
+            (65, diagnostic, [], 0),
+            (65, diagnostic, [], 65),
+        ]:
+            with self.subTest(status=status, line=line, flags=flags, retry_status=retry_status), \
+                    patch('run_ios.subprocess.Popen') as popen, patch('run_ios.run') as retry, \
+                    patch('run_ios.auth_flags', return_value=flags) as auth, patch('builtins.print'):
+                process = popen.return_value.__enter__.return_value
+                process.stdout = [line + '\n']
+                process.wait.return_value = status
+                if retry_status == 65:
+                    retry.side_effect = subprocess.CalledProcessError(65, 'xcodebuild')
+                    with self.assertRaisesRegex(ValueError, 'ASC_KEY_PATH'):
+                        run_ios.build(selector)
+                elif status and retry_status is None:
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        run_ios.build(selector)
+                else:
+                    run_ios.build(selector)
+                if retry_status is None:
+                    auth.assert_not_called()
+                    retry.assert_not_called()
+                else:
+                    extra = ['-allowProvisioningUpdates', *flags] if flags else []
+                    retry.assert_called_once_with(['xcodebuild', *selector, *extra, '-quiet', 'build'])
+
+    def test_watch_uses_embedded_product_after_installing_its_phone_companion(self):
+        root = Path.home() / 'dev'
+        top = root / 'top-scores/ios/Top Scores.xcodeproj'
+        soccer = root / 'top-scores-soccer/TopScoresSoccer.xcodeproj'
+        watch = dict(self.phone, name='Mike’s Apple\xa0Watch', identifier='watch', platform='com.apple.platform.watchos')
+        self.assertEqual(phone_status.select_device([watch], run_ios.WATCH_DEVICE), watch)
+        with tempfile.TemporaryDirectory() as temp:
+            app = Path(temp) / 'Scores.app'
+            product = app / 'Watch/Live Scores.app'
+            product.mkdir(parents=True)
+            (product / 'Info.plist').write_bytes(plistlib.dumps({'CFBundleIdentifier': 'test.scores.watch'}))
+            settings = dict(PRODUCT_TYPE='com.apple.product-type.application', PLATFORM_NAME='iphoneos',
+                            TARGET_BUILD_DIR=temp, WRAPPER_NAME=app.name, PRODUCT_BUNDLE_IDENTIFIER='test.scores')
+            with patch('sys.argv', ['i', 'top', 'watch']), \
+                    patch('run_ios.find_available_device', side_effect=[self.phone, watch]), \
+                    patch('run_ios.discover', return_value=[soccer, top]), \
+                    patch('run_ios.workspace_for', return_value=top) as workspace, \
+                    patch('run_ios.scheme_candidates', return_value=['Scores']), \
+                    patch('run_ios.capture', return_value=json.dumps([dict(buildSettings=settings)])), \
+                    patch('run_ios.wait_for_unlock') as unlock, patch('run_ios.build') as build, \
+                    patch('run_ios.run', side_effect=[
+                        None, subprocess.CalledProcessError(1, 'install', stderr='Connection interrupted'),
+                        None, None]) as run, patch('run_ios.time.sleep'), patch('builtins.print'):
+                run_ios.main()
+            workspace.assert_called_once_with(top)
+            phone_install, watch_install, retry, launch = [c.args[0] for c in run.call_args_list]
+            self.assertIn('id=udid', build.call_args.args[0])
+            self.assertEqual(phone_install[-2:], ['udid', str(app)])
+            self.assertEqual(watch_install[-5:], ['--device', 'watch', '--timeout', '180', str(product)])
+            self.assertEqual(retry, watch_install)
+            self.assertEqual(launch[-3:], ['watch', '--terminate-existing', 'test.scores.watch'])
+            self.assertEqual([c.args for c in unlock.call_args_list],
+                             [(self.phone,), (watch,), (watch, 'launch the app')])
+
+    def test_watch_unlock_timeout_reaches_devicectl_and_subprocess(self):
+        device = dict(self.phone, platform='com.apple.platform.watchos')
+        response = subprocess.CompletedProcess([], 0, stdout='{"result":{"passcodeRequired":false}}')
+        with patch('phone_status.subprocess.run', return_value=response) as run:
+            run_ios.wait_for_unlock(device)
+        command = run.call_args.args[0]
+        self.assertEqual(command[command.index('--timeout') + 1], '45')
+        self.assertEqual(run.call_args.kwargs['timeout'], 46)
+
+    def test_watch_signing_failure_is_reported_without_retry(self):
+        device = dict(self.phone, platform='com.apple.platform.watchos')
+        response = subprocess.CompletedProcess(['install'], 1, stderr='Invalid provisioning profile')
+        with patch('run_ios.subprocess.run', return_value=response) as run, patch('builtins.print'):
+            with self.assertRaises(subprocess.CalledProcessError):
+                run_ios.install(device, Path('Watch.app'))
+        run.assert_called_once()
+
+    def test_watch_requires_one_embedded_product(self):
+        with tempfile.TemporaryDirectory() as temp:
+            app = Path(temp) / 'Phone.app'
+            with self.assertRaisesRegex(ValueError, 'found 0'):
+                run_ios.embedded_watch_app(app)
+            for name in ['A.app', 'B.app']:
+                (app / 'Watch' / name).mkdir(parents=True)
+            with self.assertRaisesRegex(ValueError, 'found 2'):
+                run_ios.embedded_watch_app(app)
 
     def test_both_stops_before_build_when_second_ipad_is_offline(self):
         with patch('sys.argv', ['i', 'stone', 'both']), patch('run_ios.find_available_device',

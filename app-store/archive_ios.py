@@ -21,16 +21,17 @@ def capture(args):
     return subprocess.check_output(args, text=True)
 
 
-def discover(root):
+def discover(root, *, top_level=False):
     projects = []
     for directory, dirs, _ in os.walk(root):
         dirs[:] = sorted(d for d in dirs if not d.startswith('.') and d not in EXCLUDED)
-        for name in dirs[:]:
-            if name.endswith(('.xcodeproj', '.xcworkspace', '.xcarchive')):
-                dirs.remove(name)
-                if name.endswith('.xcodeproj'):
-                    path = Path(directory) / name
-                    projects.append(path)
+        local_projects = [Path(directory) / d for d in dirs if d.endswith('.xcodeproj')]
+        projects.extend(local_projects)
+        if top_level and local_projects:
+            dirs.clear()
+        else:
+            dirs[:] = [d for d in dirs if not d.endswith(('.xcodeproj', '.xcworkspace', '.xcarchive'))
+                       and not (top_level and d == 'SourcePackages')]
     return projects
 
 
@@ -68,7 +69,7 @@ def choose(items, label):
             return items[int(answer) - 1]
 
 
-def resolve(projects, root, query):
+def resolve(projects, root, query, *, prefer_prefix=False):
     if not query:
         cwd = Path.cwd().resolve()
         candidates = [p for p in projects if cwd == p.parent or cwd in p.parents or p.parent in cwd.parents]
@@ -77,6 +78,8 @@ def resolve(projects, root, query):
             candidates = [p for p in projects if p.is_relative_to(repo)]
     else:
         candidates = [p for p in projects if query.lower() in [n.lower() for n in names(p, root)[:2]]]
+        if not candidates and prefer_prefix and len(query) >= 3:
+            candidates = [p for p in projects if any(n.lower().startswith(query.lower()) for n in names(p, root)[:2])]
         if not candidates:
             candidates = [p for p in projects if matches(query, names(p, root))]
     return choose(candidates, 'Xcode project')
@@ -99,10 +102,16 @@ def workspace_for(project):
     return choose(candidates, 'workspace') if candidates else project
 
 
-def scheme_candidates(project, container):
+def action_xml(tree, name):
+    action = tree.find(name)
+    return ET.canonicalize(ET.tostring(action), strip_text=True) if action is not None else ''
+
+
+def scheme_candidates(project, container, *, for_install=False):
     raw = capture(['plutil', '-convert', 'json', '-o', '-', str(project / 'project.pbxproj')])
     objects = json.loads(raw)['objects']
     candidates = {}
+    run_actions = {}
     for owner in {project, container}:
         for file in (owner / 'xcshareddata/xcschemes').glob('*.xcscheme'):
             tree = ET.parse(file)
@@ -115,6 +124,8 @@ def scheme_candidates(project, container):
                 ref = entry.find('BuildableReference')
                 if entry.get('buildForArchiving') != 'YES' or ref is None:
                     continue
+                if for_install and entry.get('buildForRunning') == 'NO':
+                    continue
                 target = objects.get(ref.get('BlueprintIdentifier'), {})
                 if target.get('productType') != 'com.apple.product-type.application':
                     continue
@@ -124,6 +135,14 @@ def scheme_candidates(project, container):
                 if 'watch' in platforms and 'iphone' not in platforms:
                     continue
                 candidates[file.stem] = archive.get('buildConfiguration', 'Release')
+                if for_install:
+                    # Test variants can have exactly the same build and launch actions as the app.
+                    run_actions[file.stem] = (ref.get('BlueprintName'), action_xml(tree, 'BuildAction'),
+                                              action_xml(tree, 'LaunchAction'), action_xml(tree, 'TestAction'))
+    for name, (target_name, build, launch, test) in run_actions.items():
+        primary = run_actions.get(target_name)
+        if primary and primary[1:3] == (build, launch) and primary[3] != test:
+            del candidates[name]
     return candidates
 
 

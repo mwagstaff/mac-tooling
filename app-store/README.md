@@ -58,16 +58,23 @@ The helper does not submit a review or release an app publicly.
 
 ## Build and run on a device
 
-`i` (backed by `run_ios.zsh`) builds an app with the same project matching as `a`,
+`i` (backed by `run_ios.zsh`) builds the selected app,
 installs it on a paired physical device and launches it. The scheme's Run
 configuration (normally Debug) and Xcode's default DerivedData are used, so builds
 are incremental. The device defaults to "Mike's iPhone" and must be unlocked to launch.
+Discovery skips Swift package checkouts and stops descending a folder once it finds an Xcode project there.
+A repository or project name prefix takes precedence over a substring match, so `i tab` selects Tab1.
 For device builds, each target uses its configured development team, falling back
 to the Top Scores team (`SJ8X4DLAN9`) if empty. This only affects the current build.
+If Xcode reports “No Accounts”, `i` retries the build once using the App Store
+Connect key configured above. Without a configured key it retries with locally
+installed profiles. Those profiles must cover every target and its entitlements,
+including any embedded watch app or extension.
 
 ```zsh
 i                                  # Pick from a list of all apps
 i train-uk                         # Mike’s iPhone
+i top watch                        # Install Top Scores on Mike’s iPhone, then install and launch on Mike’s Apple Watch
 i stone both                       # Build once, install and launch on both iPads
 i stone skyla                      # Stone Age Settlers on Ippygelda (Skyla’s iPad)
 i princess nova                    # Princess Ball on Ippy (Nova’s iPad)
@@ -75,6 +82,12 @@ i top*                             # Prompts if several projects match
 i --device 'Ippy (Nova’s iPad)' tube
 i --list
 ```
+
+For `watch`, the selected iPhone scheme must embed a companion watch app.
+Both devices must be reachable and unlocked. The command builds once and takes
+the watch app and its bundle identifier from the resulting iPhone app. Watch unlock
+checks allow 45 seconds. If the watch connection drops during installation, the
+command waits three seconds and retries the watch install once using the same build.
 
 Before selecting a project or invoking Xcode build tools, `i` checks whether Xcode
 can reach the requested physical device over USB or Wi-Fi. If Xcode reports a

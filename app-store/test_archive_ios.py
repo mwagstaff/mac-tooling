@@ -20,6 +20,20 @@ class ArchiveTests(unittest.TestCase):
                 path.mkdir(parents=True)
             self.assertEqual(archive.discover(root), [expected])
 
+    def test_installer_finds_outer_projects_and_prefers_tab1(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tab = root / 'tab1.net/ios/Tab1.xcodeproj'
+            other = root / 'unforgettable/Unforgettable.xcodeproj'
+            game = root / 'games/year3/islands/Game.xcodeproj'
+            for path in [tab, other, game, tab.parent / 'examples/Demo.xcodeproj',
+                         tab.parent / 'build-device/SourcePackages/checkouts/AppAuth/AppAuth.xcodeproj',
+                         root / 'cache/SourcePackages/checkouts/Other.xcodeproj']:
+                path.mkdir(parents=True)
+            projects = archive.discover(root, top_level=True)
+            self.assertCountEqual(projects, [tab, other, game])
+            self.assertEqual(archive.resolve(projects, root, 'tab', prefer_prefix=True), tab)
+
     def test_exact_name_wins_and_ambiguity_fails_without_terminal(self):
         root = Path('/dev')
         projects = [root / 'top-scores/ios/Top Scores.xcodeproj', root / 'top-scores-soccer/App.xcodeproj']
@@ -57,6 +71,26 @@ class ArchiveTests(unittest.TestCase):
                 (schemes / f'{name}.xcscheme').write_text(f'<Scheme><BuildAction><BuildActionEntries>{entries}</BuildActionEntries></BuildAction><ArchiveAction buildConfiguration="Release"/></Scheme>')
             with patch.object(archive, 'capture', return_value=json.dumps({'objects': objects})):
                 self.assertEqual(archive.scheme_candidates(project, project), {'Phone': 'Release'})
+
+    def test_installer_hides_test_variants_and_keeps_distinct_launches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp) / 'Phone.xcodeproj'
+            schemes = project / 'xcshareddata/xcschemes'
+            schemes.mkdir(parents=True)
+            objects = {'app': {'productType': 'com.apple.product-type.application'}}
+            for name, config, test in [('Phone', 'Debug', 'All'), ('Paired Check', 'Debug', 'Journey'),
+                                       ('Staging', 'Staging', 'Journey')]:
+                (schemes / f'{name}.xcscheme').write_text(
+                    '<Scheme><BuildAction><BuildActionEntries><BuildActionEntry buildForArchiving="YES">'
+                    '<BuildableReference BlueprintIdentifier="app" BlueprintName="Phone"/>'
+                    '</BuildActionEntry></BuildActionEntries></BuildAction>'
+                    f'<LaunchAction buildConfiguration="{config}"/><TestAction><Test name="{test}"/>'
+                    '</TestAction><ArchiveAction/></Scheme>')
+            with patch.object(archive, 'capture', return_value=json.dumps({'objects': objects})):
+                self.assertCountEqual(archive.scheme_candidates(project, project), ['Phone', 'Paired Check', 'Staging'])
+                self.assertCountEqual(archive.scheme_candidates(project, project, for_install=True), ['Phone', 'Staging'])
+                (schemes / 'Phone.xcscheme').unlink()
+                self.assertCountEqual(archive.scheme_candidates(project, project, for_install=True), ['Paired Check', 'Staging'])
 
     def test_archive_only_never_exports_and_upload_retry_does_not_build(self):
         with tempfile.TemporaryDirectory() as tmp:
