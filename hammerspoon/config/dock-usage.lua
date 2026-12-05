@@ -119,6 +119,28 @@ local function refresh()
     refreshSpend()
 end
 
+-- Compile once per source revision. Keep ordinary all-Spaces behaviour if
+-- the Mac lacks Command Line Tools or cannot load the native helper.
+local function loadOverlaySpace()
+    local source = os.getenv("HOME") .. "/dev/mac-tooling/hammerspoon/config/dock-overlay.m"
+    local file = assert(io.open(source))
+    local hash = hs.hash.SHA256(file:read("*a"))
+    file:close()
+    local path = hs.configdir .. "/dock-overlay-" .. hash .. ".so"
+    if not hs.fs.attributes(path) then
+        local output, ok = hs.execute(string.format(
+            '/usr/bin/clang -bundle -framework Cocoa %q -o %q 2>&1', source, path .. ".tmp"))
+        assert(ok, output)
+        assert(os.rename(path .. ".tmp", path))
+    end
+    local pin = assert(package.loadlib(path, "pinDockOverlays"))
+    local release = assert(package.loadlib(path, "releaseDockSpace"))
+    return setmetatable({pin=pin}, {__gc=release})
+end
+
+local loaded, overlaySpace = pcall(loadOverlaySpace)
+if not loaded then print("Dock overlay pinning unavailable: " .. tostring(overlaySpace)) end
+
 local function draw(p, f, week, session, nativeBadge, spend)
     local key = table.concat({f.x,f.y,f.w,f.h,tostring(week),tostring(session),tostring(nativeBadge),spend or "",tostring(p.attention),tostring(p.unread)}, "/")
     if p.key == key then return end
@@ -197,8 +219,10 @@ local function draw(p, f, week, session, nativeBadge, spend)
     if not p.canvas then
         p.canvas = hs.canvas.new(f):level(hs.canvas.windowLevels.dock+1)
             :behavior({"canJoinAllSpaces","stationary","ignoresCycle"})
+        p.canvas:_accessibilitySubrole("DockUsageOverlay")
     end
     p.canvas:frame(f):replaceElements(elements):show()
+    if loaded then overlaySpace.pin() end
     p.key = key
 end
 
