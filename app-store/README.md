@@ -60,8 +60,10 @@ The helper does not submit a review or release an app publicly.
 
 `i` (backed by `run_ios.zsh`) builds the selected app,
 installs it on a paired physical device and launches it. The scheme's Run
-configuration (normally Debug) and Xcode's default DerivedData are used, so builds
-are incremental. The device defaults to "Mike's iPhone" and must be unlocked to launch.
+configuration (normally Debug) is used. Each project or workspace has a separate
+`run-ios-*` directory under Xcode’s DerivedData so incremental device builds can
+run alongside Xcode and simulator tests. Xcode waits up to 180 seconds for the
+destination during settings lookup and build. The device defaults to "Mike's iPhone" and must be unlocked to launch.
 Discovery skips Swift package checkouts and stops descending a folder once it finds an Xcode project there.
 A repository or project name prefix takes precedence over a substring match, so `i tab` selects Tab1.
 For device builds, each target uses its configured development team, falling back

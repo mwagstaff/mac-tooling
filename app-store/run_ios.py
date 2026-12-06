@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build an iOS app and run it on a connected physical device."""
 import argparse
+import hashlib
 import json
 import plistlib
 from pathlib import Path
@@ -160,8 +161,12 @@ def main():
     scheme = choose(sorted(scheme_candidates(project, container, for_install=True)), 'shared iOS application scheme')
     configuration = launch_configuration(project, container, scheme)
     destination = 'generic/platform=iOS' if args.target == 'both' else f"id={devices[0]['identifier']}"
+    # Keep incremental device builds independent of Xcode and simulator test builds.
+    key = hashlib.sha256(str(container.resolve()).encode()).hexdigest()[:12]
+    derived = Path.home() / 'Library/Developer/Xcode/DerivedData' / f'run-ios-{container.stem}-{key}'
     selector = ['-workspace' if container.suffix == '.xcworkspace' else '-project', str(container),
                 '-scheme', scheme, '-configuration', configuration, '-destination', destination,
+                '-destination-timeout', '180', '-derivedDataPath', str(derived),
                 'DEVELOPMENT_TEAM=$(inherited:default=SJ8X4DLAN9)']
     print(f'Project: {container}\nScheme: {scheme}\nConfiguration: {configuration}\n'
           f"Devices: {', '.join(device['name'] for device in devices)}", flush=True)

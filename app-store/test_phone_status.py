@@ -116,6 +116,10 @@ class PhoneStatusTests(unittest.TestCase):
                         self.assertIn('DEVELOPMENT_TEAM=$(inherited:default=SJ8X4DLAN9)', command)
                         self.assertIn(str(project), command)
                         self.assertIn('id=selected-udid', command)
+                        self.assertEqual(command[command.index('-destination-timeout') + 1], '180')
+                        derived = Path(command[command.index('-derivedDataPath') + 1])
+                        self.assertTrue(derived.name.startswith(f'run-ios-{project.stem}-'))
+                        settings_call.assert_called_once_with([*command, '-showBuildSettings', '-json'])
                         events.append('build')
                     else:
                         self.assertEqual(command[command.index('--device') + 1], device['identifier'])
@@ -125,7 +129,7 @@ class PhoneStatusTests(unittest.TestCase):
                         patch('run_ios.find_available_device', return_value=device) as lookup, \
                         patch('run_ios.workspace_for', return_value=project) as workspace, \
                         patch('run_ios.scheme_candidates', return_value=['Game']), \
-                        patch('run_ios.capture', return_value=json.dumps([dict(buildSettings=settings)])), \
+                        patch('run_ios.capture', return_value=json.dumps([dict(buildSettings=settings)])) as settings_call, \
                         patch('run_ios.lock_status', side_effect=lock), patch('sys.stdin.isatty', return_value=True), \
                         patch('run_ios.time.sleep'), patch('run_ios.build', side_effect=lambda selector: execute(['xcodebuild', *selector])), \
                         patch('run_ios.run', side_effect=execute), patch('builtins.print'):
