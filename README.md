@@ -90,6 +90,11 @@ Diverged histories stop with an error so you can merge them manually and rerun
 already in progress are skipped; a `main` checked out in another worktree cannot
 be switched to. Other inactive branches are not automatically merged.
 
+To exclude a checkout such as a third-party dependency from all `gc` operations,
+run `git config --local macTooling.skipCommit true` inside it. The setting applies
+to this clone only. Run `git config --local --unset macTooling.skipCommit` to
+include it again. Normal Git commands still work.
+
 Use `gc --dry-run` to preview the actions without changing files or fetching,
 or `gc --test-messages` to preview commit messages. Set `COMMIT_ROOT` to limit
 execution to another directory or a single repository.

@@ -421,7 +421,7 @@ typeset -a repositories top_directories discovery_pids discovery_outputs
 [[ -e $root/.git ]] && repositories+=("$root")
 while IFS= read -r -d '' top_directory; do
   top_directories+=("$top_directory")
-done < <(find "$root" -mindepth 1 -maxdepth 1 -type d -print0)
+done < <(find "$root" -mindepth 1 -maxdepth 1 -type d ! -name .git -print0)
 
 integer discovery_index=0
 for top_directory in $top_directories; do
@@ -494,6 +494,15 @@ process_repository() {
     print -u2 "    Could not enter repository"
     (( repo_failed++ ))
     save_worker_result "$result_file" $repo_committed $repo_pushed $repo_skipped $repo_failed
+    return
+  fi
+
+  if [[ $(git config --local --bool --get macTooling.skipCommit) == true ]]; then
+    if $dry_run || $test_messages; then
+      print -- "==> $repo_label"
+      print "    Skipped by macTooling.skipCommit"
+    fi
+    save_worker_result "$result_file" 0 0 1 0
     return
   fi
 

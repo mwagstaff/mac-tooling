@@ -230,6 +230,7 @@ BindAppShortcut("z", "Zed")
 BindAltShortcut("c", "ChatGPT Classic")
 BindAltShortcut("d", "Discord")
 BindAltShortcut("g", "Gmail")
+BindAltShortcut("p", "Photos")
 BindAltShortcut("s", "Simulator")
 
 -- Other hotkeys

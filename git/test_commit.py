@@ -91,6 +91,17 @@ Path(args[args.index("--output-last-message") + 1]).write_text("fix: update pend
 ''')
         return args_file
 
+    def test_checkout_opt_out_preserves_pending_changes_and_commits(self):
+        self.commit("local")
+        (self.repo / "pending").write_text("pending")
+        self.git("config", "--local", "macTooling.skipCommit", "true")
+        before = self.git("status", "--porcelain")
+        self.assertIn("Skipped by macTooling.skipCommit", self.run_gc("--dry-run"))
+        self.assertIn("1 skipped", self.run_gc())
+        self.assertEqual(self.git("status", "--porcelain"), before)
+        self.assertEqual(self.command(GIT, "--git-dir", str(self.remote), "rev-parse", "main"),
+                         self.initial)
+
     def test_codex_uses_supported_default_model(self):
         args_file = self.enable_codex()
         (self.repo / "pending").write_text("pending\n")
