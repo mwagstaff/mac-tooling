@@ -44,6 +44,29 @@ enum AccountCode {
     }
 }
 
+/// Finds the six-digit code in one line of OCR text from the RSA app.
+enum RSACode {
+    // The app draws its countdown just left of the code and a copy button just
+    // right of it, and OCR joins them on: "32 716 394", "716 3940" (the icon
+    // read as 0), "716 394•", "C, 716394". When the code has its middle space,
+    // that space shows where the code is, so allow a 1–2 digit countdown glued
+    // on the left and one stray character on the right. Without the space,
+    // only an exact run of six digits counts.
+    static func code(in text: String) -> String? {
+        if let m = text.firstMatch(of: #/(?:^|\D)\d{0,2}(\d{3}) (\d{3})\d?(?!\d)/#) {
+            return String(m.output.1 + m.output.2)
+        }
+        return text.firstMatch(of: #/(?:^|\D)(\d{6})(?!\d)/#).map { String($0.output.1) }
+    }
+
+    /// One half of a code that Vision split into two observations ("716",
+    /// "394"); the right half may carry the copy icon ("3940", "394•").
+    static func half(_ text: String, right: Bool) -> String? {
+        let pattern = right ? #/(\d{3})(?:\d|[^\d\s])?/# : #/(\d{3})/#
+        return text.wholeMatch(of: pattern).map { String($0.output.1) }
+    }
+}
+
 /// The RSA app shows 000000 while it loads, so give that up to 5 seconds to
 /// change before treating it as a genuine code.
 struct PlaceholderGate {
@@ -203,7 +226,16 @@ final class CodeReader: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             return AccountCode.match(lines, account: account)
         }
         try? handler.perform([locate], on: pixels, orientation: .up)
-        guard let found = Self.match(in: locate.results ?? [], candidates: 3) else { return nil }
+        var found = Self.match(in: locate.results ?? [], candidates: 3)
+        if found == nil {
+            // Fast OCR often misreads the RSA app's digits at camera distance
+            // ("n6 394" for "716 394") when accurate OCR reads them cleanly. Let
+            // accurate OCR find the code; the region re-read below still confirms it.
+            read.regionOfInterest = CGRect(x: 0, y: 0, width: 1, height: 1)
+            try? handler.perform([read], on: pixels, orientation: .up)
+            found = Self.match(in: read.results ?? [], candidates: 1)
+        }
+        guard let found else { return nil }
         read.regionOfInterest = found.box
             .insetBy(dx: -found.box.width * 0.2, dy: -found.box.height * 0.5)
             .intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
@@ -219,20 +251,21 @@ final class CodeReader: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         var halves: [(text: String, box: CGRect)] = []
         for observation in observations {
             let texts = observation.topCandidates(candidates).map(\.string)
-            let codes = texts.compactMap {
-                $0.firstMatch(of: #/\b\d{3} ?\d{3}\b/#).map { String($0.output.filter(\.isNumber)) }
-            }
+            let codes = texts.compactMap(RSACode.code(in:))
             if !codes.isEmpty { return (codes, observation.boundingBox) }
             // Vision sometimes splits "709 945" into two observations.
-            if let text = texts.first, text.wholeMatch(of: #/\d{3}/#) != nil {
+            if let text = texts.first, RSACode.half(text, right: true) != nil {
                 halves.append((text, observation.boundingBox))
             }
         }
         halves.sort { $0.box.minX < $1.box.minX }
-        for (i, left) in halves.enumerated() {
-            for right in halves[(i + 1)...]
-            where abs(left.box.midY - right.box.midY) < left.box.height / 2 {
-                return ([left.text + right.text], left.box.union(right.box))
+        for (i, leftText) in halves.enumerated() {
+            guard let left = RSACode.half(leftText.text, right: false) else { continue }
+            for rightText in halves[(i + 1)...]
+            where abs(leftText.box.midY - rightText.box.midY) < leftText.box.height / 2 {
+                if let right = RSACode.half(rightText.text, right: true) {
+                    return ([left + right], leftText.box.union(rightText.box))
+                }
             }
         }
         return nil

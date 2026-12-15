@@ -63,6 +63,9 @@ compiles itself on the first run and needs your terminal app to have Camera
 permission. The window does not take keyboard focus, so typing still works, and
 the camera is switched off as soon as the prompt finishes by any route. If the
 camera is unavailable or you close its window, typing and the clipboard still work.
+The reader allows for the RSA app's countdown left of the code and its copy
+button on the right, which OCR often joins on (`32 716 3940`); run
+`python3 camera-otp/test_rsa_reading.py` from the repository root to check this.
 Leading zeroes are preserved. The token and prefix must still total exactly
 12 digits; manual entry continues to support 6- or 8-digit tokens.
 
