@@ -66,6 +66,11 @@ camera is unavailable or you close its window, typing and the clipboard still wo
 The reader allows for the RSA app's countdown left of the code and its copy
 button on the right, which OCR often joins on (`32 716 3940`); run
 `python3 camera-otp/test_rsa_reading.py` from the repository root to check this.
+On macOS 27 the accurate OCR model is prepared again after every restart,
+which takes about 25 s. Hammerspoon runs `camera-otp/camera-otp.sh --warm-up`
+20 s after it starts, so this is normally done before you need the camera. If
+it isn't, the preview says it is preparing the code reader, while the outline
+and arrows keep working.
 Leading zeroes are preserved. The token and prefix must still total exactly
 12 digits; manual entry continues to support 6- or 8-digit tokens.
 

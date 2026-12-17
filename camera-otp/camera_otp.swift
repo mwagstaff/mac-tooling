@@ -159,13 +159,28 @@ final class CodeReader: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         session.commitConfiguration()
     }
 
-    /// Loads the OCR models on a blank frame while the camera is still starting,
-    /// so the first real frame doesn't pay the model-load cost.
+    // Accurate OCR's model is compiled per executable and cached in
+    // ~/Library/Caches/camera-otp. After a rebuild (any source change) or a
+    // macOS update, its first use took ~24 s on macOS 27 — so that happens on a
+    // queue of its own, and frames keep showing the phone outline meanwhile.
+    private let warmUpQueue = DispatchQueue(label: "camera-otp.warm-up", qos: .userInitiated)
+    private let readyLock = NSLock()
+    private var textReaderReady = false
+
+    /// Prepares both OCR models on a blank frame. Blocks; slow only after a rebuild.
+    static func prepareTextReader() {
+        var blank: CVPixelBuffer?
+        CVPixelBufferCreate(nil, 64, 64, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, nil, &blank)
+        if let blank {
+            try? VNImageRequestHandler(cvPixelBuffer: blank).perform([textRequest(.fast), textRequest(.accurate)])
+        }
+    }
+
+    /// Loads the OCR models while the camera is still starting, without holding up frames.
     func warmUp() {
-        queue.async { [self] in
-            var blank: CVPixelBuffer?
-            CVPixelBufferCreate(nil, 64, 64, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, nil, &blank)
-            if let blank { try? handler.perform([locate, read], on: blank) }
+        warmUpQueue.async { [self] in
+            Self.prepareTextReader()
+            readyLock.withLock { textReaderReady = true }
         }
     }
 
@@ -179,6 +194,12 @@ final class CodeReader: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         let aimingBox = phoneTracker.aimingBox
         // Publish positioning before OCR: any phone screen can be used for aiming.
         DispatchQueue.main.async { self.onPosition?(phone, size, aimingBox) }
+        guard readyLock.withLock({ textReaderReady }) else {
+            DispatchQueue.main.async {
+                self.onGuidance?("Preparing the code reader — up to 30 s after an update", false)
+            }
+            return
+        }
         let code = code(in: pixels)
         // The RSA test and login share one rule, so the test only shows a code
         // as detected when the login would accept it.
@@ -304,6 +325,11 @@ private func textRequest(_ level: VNRequestTextRecognitionLevel) -> VNRecognizeT
 let reader = CodeReader()
 
 var arguments = Array(CommandLine.arguments.dropFirst())
+if arguments == ["--warm-up"] {
+    // No camera: just prepare the OCR models, e.g. straight after deploying.
+    CodeReader.prepareTextReader()
+    exit(0)
+}
 if arguments.first == "--preview" {
     reader.previewOnly = true
     arguments.removeFirst()
@@ -311,7 +337,7 @@ if arguments.first == "--preview" {
 if arguments.count == 2 && arguments[0] == "--account" && !arguments[1].isEmpty {
     reader.account = arguments[1]
 } else if !arguments.isEmpty {
-    fail("Usage: camera-otp [--preview] [--account 'Service: account']")
+    fail("Usage: camera-otp [--preview] [--account 'Service: account'] | --warm-up")
 }
 
 func fail(_ message: String) -> Never {
