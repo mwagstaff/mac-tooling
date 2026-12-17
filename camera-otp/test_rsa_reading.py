@@ -34,6 +34,21 @@ precondition(RSACode.half("3940", right: true) == "394")
 precondition(RSACode.half("394•", right: true) == "394")
 precondition(RSACode.half("39401", right: true) == nil)
 precondition(RSACode.half("32", right: false) == nil)
+func confirm(_ reads: [(String?, Double)]) -> String? {
+    var c = CodeConfirmation()
+    var result: String?
+    for (code, at) in reads { result = c.add(code, at: at) }
+    return result
+}
+precondition(confirm([("716394", 0), ("716394", 0.4)]) == "716394", "two in a row")
+precondition(confirm([("716394", 0), (nil, 0.4), ("716394", 0.8)]) == "716394",
+             "a missed frame between two reads must not reset it")
+precondition(confirm([("716394", 0)]) == nil, "one read is never enough")
+precondition(confirm([("716394", 0), ("718394", 0.4), ("716394", 0.8)]) == nil,
+             "any disagreeing recent read blocks it")
+precondition(confirm([("716394", 0), ("716394", 3.0)]) == nil, "reads too far apart")
+precondition(confirm([("718394", 0), (nil, 1), (nil, 2.6), ("716394", 2.7), ("716394", 3.1)]) == "716394",
+             "an old misread expires")
 print("RSA code reading checks passed")
 '''
 with tempfile.TemporaryDirectory() as directory:

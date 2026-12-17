@@ -67,6 +67,21 @@ enum RSACode {
     }
 }
 
+/// Accepts a code once two recent reads agree and no recent read disagrees.
+/// Reads of a real camera come and go (read, miss, read), so requiring two
+/// reads in a row could hold off a clearly visible code indefinitely.
+struct CodeConfirmation {
+    private var recent: [(code: String?, at: TimeInterval)] = []
+
+    mutating func add(_ code: String?, at now: TimeInterval) -> String? {
+        recent.append((code, now))
+        recent = Array(recent.filter { now - $0.at <= 2.5 }.suffix(4))
+        let codes = recent.compactMap(\.code)
+        guard codes.count >= 2, Set(codes).count == 1 else { return nil }
+        return codes[0]
+    }
+}
+
 /// The RSA app shows 000000 while it loads, so give that up to 5 seconds to
 /// change before treating it as a genuine code.
 struct PlaceholderGate {
@@ -106,6 +121,7 @@ final class CodeReader: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private var phoneTracker = PhoneTracker()
     private var lastCode: String?
     private var placeholderGate = PlaceholderGate()
+    private var confirmation = CodeConfirmation()
     private var done = false
     var account: String?
     var previewOnly = false
@@ -164,15 +180,20 @@ final class CodeReader: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         // Publish positioning before OCR: any phone screen can be used for aiming.
         DispatchQueue.main.async { self.onPosition?(phone, size, aimingBox) }
         let code = code(in: pixels)
+        // The RSA test and login share one rule, so the test only shows a code
+        // as detected when the login would accept it.
+        let confirmed = account == nil ? confirmation.add(code, at: ProcessInfo.processInfo.systemUptime) : code
         var message = code == nil ? Aiming.direction(for: aimingBox) : "Code detected — hold still"
-        if previewOnly && code != nil {
+        if account == nil && code != nil && confirmed == nil {
+            message = "Reading the code — hold still"
+        } else if previewOnly && code != nil {
             message = "Code detected — test only; nothing copied or submitted"
         } else if account != nil && code != nil && Date().timeIntervalSince1970.truncatingRemainder(dividingBy: 30) >= 25 {
             message = "Waiting for the next code — hold still"
         } else if account == nil && code == "000000" {
             message = "Waiting for the RSA token to finish loading"
         }
-        DispatchQueue.main.async { self.onGuidance?(message, code != nil) }
+        DispatchQueue.main.async { self.onGuidance?(message, confirmed != nil) }
         guard !previewOnly else { return }
         if account != nil {
             // Leave time to fill and submit near the usual 30-second TOTP rollover.
@@ -190,12 +211,11 @@ final class CodeReader: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             DispatchQueue.main.async { self.onCode?(code) }
             return
         }
-        // Require two consecutive frames to agree, guarding against a one-off misread.
-        if let code, code == lastCode, placeholderGate.accepts(code) {
+        // Two agreeing recent reads guard against a one-off misread.
+        if let confirmed, placeholderGate.accepts(confirmed) {
             done = true
-            DispatchQueue.main.async { self.onCode?(code) }
+            DispatchQueue.main.async { self.onCode?(confirmed) }
         }
-        lastCode = code
     }
 
     private func phone(in pixels: CVPixelBuffer) -> PhoneOutline? {
