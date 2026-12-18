@@ -337,19 +337,41 @@ hs.hotkey.bind({"alt", "cmd"}, "l", function()
     hs.caffeinate.lockScreen()
 end)
 
--- Bind ctrl + alt + d to toggle screen brightness to 20%, restoring the
--- previous brightness when pressed again.
-local savedBrightness = nil
+-- Set the built-in keyboard backlight and return its previous level.
+local function setKeyboardBrightness(level)
+    local ok, previous = hs.osascript.javascript(string.format([[
+        $.NSBundle.bundleWithPath("/System/Library/PrivateFrameworks/CoreBrightness.framework").load;
+        const client = $.NSClassFromString("KeyboardBrightnessClient").alloc.init;
+        const id = client.copyKeyboardBacklightIDs.objectAtIndex(0).unsignedLongLongValue;
+        const previous = client.brightnessForKeyboard(id);
+        if (!client.setBrightnessForKeyboard(%g, id)) throw Error("Keyboard brightness change failed");
+        previous;
+    ]], level))
+    if ok then return previous end
+    hs.alert.show("Couldn’t change keyboard brightness")
+end
 
-hs.hotkey.bind({"ctrl", "cmd"}, "`", function()
-    if savedBrightness == nil then
-        savedBrightness = hs.brightness.get()
-        hs.brightness.set(5)
-    else
-        hs.brightness.set(savedBrightness)
-        savedBrightness = nil
+local function toggleBacklights()
+    local saved = hs.settings.get("backlightsBeforeBlackout")
+    if saved then
+        if saved.screen and hs.brightness.set(saved.screen) then saved.screen = nil end
+        if saved.keyboard and setKeyboardBrightness(saved.keyboard) then saved.keyboard = nil end
+        if next(saved) then
+            hs.settings.set("backlightsBeforeBlackout", saved)
+        else
+            hs.settings.clear("backlightsBeforeBlackout")
+        end
+        return
     end
-end)
+
+    local screen = hs.brightness.get()
+    local levels = { keyboard = setKeyboardBrightness(0) }
+    if screen and hs.brightness.set(0) then levels.screen = screen end
+    if next(levels) then hs.settings.set("backlightsBeforeBlackout", levels) end
+end
+
+hs.hotkey.bind({"ctrl", "alt"}, "`", toggleBacklights)
+hs.hotkey.bind({"ctrl", "cmd"}, "`", toggleBacklights)
 
 
 
