@@ -4,14 +4,17 @@ local root = os.getenv("HOME") .. "/dev/mac-tooling/"
 local active
 local escape
 
--- On macOS 27 the camera reader's accurate OCR model is prepared again after
--- every restart, which held up the first capture by ~24 s. Prepare it quietly
--- shortly after Hammerspoon starts; it takes well under a second once cached.
+-- macOS 27 clears the camera reader's prepared OCR model within hours, and the
+-- next capture then waits ~24 s. Check it every 10 minutes: well under a second
+-- when still cached, otherwise prepared in the background.
 -- Kept on M: unreferenced Hammerspoon timers and tasks can be garbage-collected.
-M.warmUpTimer = hs.timer.doAfter(20, function()
+local function warmUp()
+    if active or M.warmUp then return end
     M.warmUp = hs.task.new(root .. "camera-otp/camera-otp.sh", function() M.warmUp = nil end, {"--warm-up"})
-    M.warmUp:start()
-end)
+    if not M.warmUp:start() then M.warmUp = nil end
+end
+M.warmUpStart = hs.timer.doAfter(20, warmUp)
+M.warmUpTimer = hs.timer.doEvery(600, warmUp)
 
 local function json(value)
     if value == nil then return "null" end

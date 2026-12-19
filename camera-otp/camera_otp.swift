@@ -44,6 +44,46 @@ enum AccountCode {
     }
 }
 
+/// Troubleshooting log: ~/Library/Logs/camera-otp.log. Never holds a code or
+/// anything readable from the camera: OCR text is logged by shape only.
+enum DebugLog {
+    static let url = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Logs/camera-otp.log")
+    private static let started = ProcessInfo.processInfo.systemUptime
+    private static let lock = NSLock()
+    private static let clock: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+        return f
+    }()
+    private static let file: FileHandle? = {
+        let manager = FileManager.default
+        let size = (try? manager.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
+        if size > 1_000_000 {
+            let old = url.appendingPathExtension("old")
+            try? manager.removeItem(at: old)
+            try? manager.moveItem(at: url, to: old)
+        }
+        // O_APPEND keeps lines whole when the warm-up and a login overlap.
+        let descriptor = open(url.path, O_WRONLY | O_CREAT | O_APPEND, 0o600)
+        return descriptor < 0 ? nil : FileHandle(fileDescriptor: descriptor)
+    }()
+
+    static func write(_ message: String) {
+        lock.withLock {
+            let elapsed = String(format: "+%.2fs", ProcessInfo.processInfo.systemUptime - started)
+            let line = "\(clock.string(from: Date())) [\(getpid())] \(elapsed) \(message)\n"
+            try? file?.write(contentsOf: Data(line.utf8))
+        }
+    }
+
+    /// "32 716 3940" becomes "## ### ####"; letters become "a".
+    static func shape(_ text: String) -> String {
+        String(text.map { $0.isNumber ? "#" : $0.isLetter ? "a" : $0 })
+    }
+}
+
 /// Finds the six-digit code in one line of OCR text from the RSA app.
 enum RSACode {
     // The app draws its countdown just left of the code and a copy button just
@@ -139,6 +179,7 @@ final class CodeReader: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             throw NSError(domain: "camera-otp", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "No camera found"])
         }
+        DebugLog.write("camera: \(device.localizedName)")
         session.beginConfiguration()
         session.addInput(try AVCaptureDeviceInput(device: device))
         // Not 1080p: on the real camera, fast OCR then failed to find the code at all.
@@ -160,15 +201,28 @@ final class CodeReader: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     }
 
     // Accurate OCR's model is compiled per executable and cached in
-    // ~/Library/Caches/camera-otp. After a rebuild (any source change) or a
-    // macOS update, its first use took ~24 s on macOS 27 — so that happens on a
-    // queue of its own, and frames keep showing the phone outline meanwhile.
+    // ~/Library/Caches/camera-otp. macOS 27 clears that cache within hours, and
+    // the next use then takes ~24 s — and blocks every other Vision call in the
+    // same process. So a child process fills the cache, and frames keep showing the
+    // phone outline meanwhile.
     private let warmUpQueue = DispatchQueue(label: "camera-otp.warm-up", qos: .userInitiated)
     private let readyLock = NSLock()
     private var textReaderReady = false
+    // Frame-queue state for the troubleshooting log.
+    private var lastSummary = ""
+    private var lastSummaryAt: TimeInterval = 0
+    private var trackingNote = ""
+    private var ocrNote = ""
 
-    /// Prepares both OCR models on a blank frame. Blocks; slow only after a rebuild.
+    /// Prepares both OCR models on a blank frame. Blocks; slow when macOS has cleared the cache.
     static func prepareTextReader() {
+        let began = ProcessInfo.processInfo.systemUptime
+        DebugLog.write("text reader: preparing")
+        defer {
+            let took = ProcessInfo.processInfo.systemUptime - began
+            DebugLog.write(String(format: "text reader: ready after %.2fs (%@)", took,
+                                  took > 2 ? "cache was missing" : "cached"))
+        }
         var blank: CVPixelBuffer?
         CVPixelBufferCreate(nil, 64, 64, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, nil, &blank)
         if let blank {
@@ -179,7 +233,17 @@ final class CodeReader: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     /// Loads the OCR models while the camera is still starting, without holding up frames.
     func warmUp() {
         warmUpQueue.async { [self] in
-            Self.prepareTextReader()
+            let child = Process()
+            child.executableURL = Bundle.main.executableURL
+            child.arguments = ["--warm-up"]
+            child.standardOutput = FileHandle.nullDevice  // stdout is for the code only
+            do {
+                try child.run()
+                child.waitUntilExit()
+            } catch {
+                DebugLog.write("could not start the warm-up process: \(error.localizedDescription)")
+            }
+            Self.prepareTextReader()  // quick now that the cache is filled
             readyLock.withLock { textReaderReady = true }
         }
     }
@@ -190,13 +254,18 @@ final class CodeReader: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         guard analysisSchedule.begin(at: ProcessInfo.processInfo.systemUptime) else { return }
         defer { analysisSchedule.finish(at: ProcessInfo.processInfo.systemUptime) }
         let size = CGSize(width: CVPixelBufferGetWidth(pixels), height: CVPixelBufferGetHeight(pixels))
+        let ready = readyLock.withLock { textReaderReady }
+        let frameBegan = ProcessInfo.processInfo.systemUptime
+        ocrNote = ready ? "" : "ocr waiting for text reader"
         let phone = phone(in: pixels)
+        let outlineTook = ProcessInfo.processInfo.systemUptime - frameBegan
+        defer { logFrame(outlineTook: outlineTook, total: ProcessInfo.processInfo.systemUptime - frameBegan) }
         let aimingBox = phoneTracker.aimingBox
         // Publish positioning before OCR: any phone screen can be used for aiming.
         DispatchQueue.main.async { self.onPosition?(phone, size, aimingBox) }
-        guard readyLock.withLock({ textReaderReady }) else {
+        guard ready else {
             DispatchQueue.main.async {
-                self.onGuidance?("Preparing the code reader — up to 30 s after an update", false)
+                self.onGuidance?("Preparing the code reader — this can take up to 30 s", false)
             }
             return
         }
@@ -235,24 +304,41 @@ final class CodeReader: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         // Two agreeing recent reads guard against a one-off misread.
         if let confirmed, placeholderGate.accepts(confirmed) {
             done = true
+            DebugLog.write("code confirmed by two reads; handing it over")
             DispatchQueue.main.async { self.onCode?(confirmed) }
         }
+    }
+
+    /// One log line when the picture changes, when a frame is slow, or every 2 s.
+    private func logFrame(outlineTook: TimeInterval, total: TimeInterval) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let summary = "\(trackingNote); \(ocrNote)"
+        guard summary != lastSummary || total > 1 || now - lastSummaryAt >= 2 else { return }
+        lastSummary = summary
+        lastSummaryAt = now
+        DebugLog.write(String(format: "frame: outline %.2fs, total %.2fs; ", outlineTook, total) + summary)
     }
 
     private func phone(in pixels: CVPixelBuffer) -> PhoneOutline? {
         // Full resolution is useful for OCR, but unnecessary for outlines/faces.
         let scale = min(1, 640 / CGFloat(CVPixelBufferGetWidth(pixels)))
         let image = CIImage(cvPixelBuffer: pixels).transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-        do { try VNImageRequestHandler(ciImage: image, orientation: .up).perform([rectangles, faces]) }
-        catch {
+        do {
+            try VNImageRequestHandler(ciImage: image, orientation: .up)
+                .perform([rectangles, faces])
+        } catch {
+            trackingNote = "outline detection failed: \(error.localizedDescription)"
             phoneTracker = PhoneTracker()
             return nil
         }
         let outlines = (rectangles.results ?? []).map {
             PhoneOutline(points: [$0.topLeft, $0.topRight, $0.bottomRight, $0.bottomLeft])
         }
-        return phoneTracker.update(outlines, faces: (faces.results ?? []).map(\.boundingBox),
-                                   now: ProcessInfo.processInfo.systemUptime)
+        let faceBoxes = (faces.results ?? []).map(\.boundingBox)
+        let tracked = phoneTracker.update(outlines, faces: faceBoxes, now: ProcessInfo.processInfo.systemUptime)
+        let state = tracked != nil ? "phone locked" : phoneTracker.aimingBox != nil ? "phone pending" : "no phone"
+        trackingNote = "\(state), \(outlines.count) outlines, \(faceBoxes.count) faces"
+        return tracked
     }
 
     /// The code in one frame, only if fast and accurate OCR agree on it.
@@ -268,7 +354,9 @@ final class CodeReader: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         }
         try? handler.perform([locate], on: pixels, orientation: .up)
         var found = Self.match(in: locate.results ?? [], candidates: 3)
+        var finder = "fast"
         if found == nil {
+            finder = "accurate"
             // Fast OCR often misreads the RSA app's digits at camera distance
             // ("n6 394" for "716 394") when accurate OCR reads them cleanly. Let
             // accurate OCR find the code; the region re-read below still confirms it.
@@ -276,14 +364,27 @@ final class CodeReader: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             try? handler.perform([read], on: pixels, orientation: .up)
             found = Self.match(in: read.results ?? [], candidates: 1)
         }
-        guard let found else { return nil }
+        guard let found else {
+            ocrNote = "no code; saw \(Self.shapes(locate.results)) / \(Self.shapes(read.results))"
+            return nil
+        }
         read.regionOfInterest = found.box
             .insetBy(dx: -found.box.width * 0.2, dy: -found.box.height * 0.5)
             .intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
         try? handler.perform([read], on: pixels, orientation: .up)
         guard let code = Self.match(in: read.results ?? [], candidates: 1)?.codes.first,
-              found.codes.contains(code) else { return nil }
+              found.codes.contains(code) else {
+            ocrNote = "code found by \(finder) OCR, but the re-read disagreed: \(Self.shapes(read.results))"
+            return nil
+        }
+        ocrNote = "code read (found by \(finder) OCR)"
         return code
+    }
+
+    /// Shapes of the lines that could be a code (three or more digits), for the log.
+    private static func shapes(_ observations: [VNRecognizedTextObservation]?) -> [String] {
+        (observations ?? []).compactMap { $0.topCandidates(1).first?.string }
+            .filter { $0.filter(\.isNumber).count >= 3 }.prefix(4).map(DebugLog.shape)
     }
 
     /// 6-digit codes among each observation's top candidates, and where they are.
@@ -327,6 +428,10 @@ let reader = CodeReader()
 var arguments = Array(CommandLine.arguments.dropFirst())
 if arguments == ["--warm-up"] {
     // No camera: just prepare the OCR models, e.g. straight after deploying.
+    DebugLog.write("--- warm-up started")
+    // One at a time: a second warm-up waits, then finds the cache filled.
+    let lockFile = open(NSTemporaryDirectory() + "camera-otp-warm-up.lock", O_WRONLY | O_CREAT, 0o600)
+    if lockFile >= 0 { flock(lockFile, LOCK_EX) }
     CodeReader.prepareTextReader()
     exit(0)
 }
@@ -341,14 +446,20 @@ if arguments.count == 2 && arguments[0] == "--account" && !arguments[1].isEmpty 
 }
 
 func fail(_ message: String) -> Never {
+    DebugLog.write("failed: \(message)")
     FileHandle.standardError.write(Data((message + "\n").utf8))
     exit(1)
 }
 
 func start() {
+    let mode = reader.account != nil ? "account" : "RSA"
+    DebugLog.write("--- \(mode) \(reader.previewOnly ? "camera test" : "capture") started")
     do { try reader.configure() } catch { fail("camera-otp: \(error.localizedDescription)") }
     reader.warmUp()
-    DispatchQueue.global(qos: .userInteractive).async { reader.session.startRunning() }
+    DispatchQueue.global(qos: .userInteractive).async {
+        reader.session.startRunning()
+        DebugLog.write("camera running: \(reader.session.isRunning)")
+    }
     DispatchQueue.main.async(execute: showPreview)
 }
 
@@ -676,7 +787,10 @@ func showPreview() {
     window.orderFrontRegardless()
     NotificationCenter.default.addObserver(
         forName: NSWindow.willCloseNotification, object: window, queue: .main
-    ) { _ in exit(reader.previewOnly ? 0 : 1) }
+    ) { _ in
+        DebugLog.write("window closed")
+        exit(reader.previewOnly ? 0 : 1)
+    }
 }
 
 reader.onCode = { code in
